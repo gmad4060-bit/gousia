@@ -1,4 +1,2 @@
-pandas
-openpyxl
-reportlab
-pillow
+Flask
+gunicorn

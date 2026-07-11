@@ -6,6 +6,7 @@ import sys
 import subprocess
 import traceback
 import tempfile
+import threading
 import openpyxl
 from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
@@ -28,6 +29,7 @@ DB_NAME = "school.db"
 
 import settings_helper as sh
 from openpyxl.drawing.image import Image as XLImage
+import ai_assistant as ai
 
 
 def stamp_logo(ws, anchor_cell="A1", header_row=1, size=40, col_width=9):
@@ -629,11 +631,13 @@ class ResultsPage(ctk.CTkFrame):
         self.tab_examset = self.tabview.add("⚙ Exam Setting")
         self.tab_marks = self.tabview.add("📝 Marks Entry")
         self.tab_results = self.tabview.add("🏆 Result / Merit List")
+        self.tab_ai = self.tabview.add("🤖 AI Assistant")
 
         self.build_subjects_tab(self.tab_subjects)
         self.build_exam_setting_tab(self.tab_examset)
         self.build_marks_tab(self.tab_marks)
         self.build_results_tab(self.tab_results)
+        self.build_ai_tab(self.tab_ai)
 
     # ================= TAB 1 : SUBJECTS =====================
     def build_subjects_tab(self, parent):
@@ -2501,6 +2505,12 @@ class ResultsPage(ctk.CTkFrame):
             command=self.export_all_marksheets_pdf
         ).pack(side="left")
 
+        self.ai_comment_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            row2, text="🤖 AI বাংলা কমেন্ট (মার্কশিটে)", variable=self.ai_comment_var,
+            font=("Segoe UI", 12, "bold"), fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER
+        ).pack(side="left", padx=(16, 0))
+
         table_frame = ctk.CTkFrame(
             parent, corner_radius=Theme.RADIUS, fg_color=Theme.CARD,
             border_width=1, border_color=Theme.CARD_BORDER
@@ -2527,6 +2537,17 @@ class ResultsPage(ctk.CTkFrame):
         if self.res_class_combo.get() not in values and values:
             self.res_class_combo.set(values[0])
         self.refresh_exam_dropdown(self.res_class_combo, self.res_exam_combo)
+
+    def get_marksheet_comment(self, record, subjects, student_class="", exam_label=""):
+        """মার্কশিটে বসানোর কমেন্ট রিটার্ন করে। 'AI বাংলা কমেন্ট' চেকবক্স অন থাকলে ও API Key
+        সেট থাকলে AI দিয়ে জেনারেট করে; ব্যর্থ হলে বা অফ থাকলে চিরাচরিত comment_for_result() ব্যবহার হয়।"""
+        if getattr(self, "ai_comment_var", None) and self.ai_comment_var.get():
+            try:
+                institute_name = sh.get_setting("institute_name") or ""
+                return ai.generate_bangla_comment(record, subjects, student_class, exam_label, institute_name)
+            except Exception:
+                pass
+        return comment_for_result(record["grade"], record["status"])
 
     def compute_results(self):
         student_class = self.res_class_combo.get()
@@ -3209,7 +3230,7 @@ class ResultsPage(ctk.CTkFrame):
         # ---------- Comment ----------
         r_idx += 1
         ws.cell(row=r_idx, column=1, value="Comment:").font = Font(bold=True)
-        comment_cell = ws.cell(row=r_idx, column=2, value=comment_for_result(record["grade"], record["status"]))
+        comment_cell = ws.cell(row=r_idx, column=2, value=self.get_marksheet_comment(record, subjects, student_class, exam_label))
         comment_cell.font = Font(bold=True, color="1B4F72")
 
         autofit_columns(ws)
@@ -3662,7 +3683,7 @@ class ResultsPage(ctk.CTkFrame):
             elements.append(Spacer(1, st['sp_sm']))
 
             # ---------- কমেন্ট / রিমার্কস বক্স ----------
-            comment_text = comment_for_result(record["grade"], record["status"])
+            comment_text = self.get_marksheet_comment(record, subjects, student_class, exam_label)
             comment_table = Table(
                 [[Paragraph(f"Comment: <b>{comment_text}</b>", comment_label_style)]],
                 colWidths=[avail_width]
@@ -3736,3 +3757,339 @@ class ResultsPage(ctk.CTkFrame):
         qr_note = "" if HAS_QRCODE else "\n\n⚠️ QR কোড যোগ করতে চাইলে টার্মিনালে চালান: pip install qrcode[pil]"
         messagebox.showinfo("Exported", f"✅ {total_students} জন Student-এর Mark Sheet PDF সেভ হয়েছে:\n{file_path}{qr_note}")
         open_file_in_default_app(file_path)
+
+    # ================= TAB 5 : 🤖 AI ASSISTANT =================
+    def build_ai_tab(self, parent):
+        """Result সম্পর্কিত AI (Claude) ফিচারসমূহ:
+        🥇 Result Summary, 🥈 Subject Analysis, 🥉 Study Recommendation,
+        🏅 Progress Analysis, 🎖️ Chat Assistant — এবং API Key সেটআপ।"""
+        self.ai_chat_history = []
+        self._ai_student_lookup = {}
+
+        # ---------- API Key কার্ড ----------
+        key_card = ctk.CTkFrame(
+            parent, corner_radius=Theme.RADIUS, fg_color=Theme.CARD,
+            border_width=1, border_color=Theme.CARD_BORDER
+        )
+        key_card.pack(fill="x", padx=10, pady=(15, 10))
+
+        # ---- Provider সিলেক্টর ----
+        prov_row = ctk.CTkFrame(key_card, fg_color="transparent")
+        prov_row.pack(fill="x", padx=12, pady=(12, 0))
+
+        ctk.CTkLabel(prov_row, text="🤖 AI Provider:", font=Theme.FONT_LABEL, text_color=Theme.PRIMARY).pack(side="left", padx=(0, 8))
+
+        self._ai_provider_display = {
+            "Claude (Anthropic)": "anthropic",
+            "OpenAI (GPT)": "openai",
+            "Gemini (Google, ফ্রি)": "gemini",
+        }
+        self._ai_provider_display_rev = {v: k for k, v in self._ai_provider_display.items()}
+
+        self.ai_provider_combo = ctk.CTkComboBox(
+            prov_row, values=list(self._ai_provider_display.keys()), width=250, state="readonly",
+            corner_radius=Theme.RADIUS_SM, height=32,
+            button_color=Theme.PRIMARY, button_hover_color=Theme.PRIMARY_HOVER,
+            command=self.on_ai_provider_change
+        )
+        self.ai_provider_combo.set(self._ai_provider_display_rev.get(ai.get_provider(), "Claude (Anthropic)"))
+        self.ai_provider_combo.pack(side="left")
+
+        key_row = ctk.CTkFrame(key_card, fg_color="transparent")
+        key_row.pack(fill="x", padx=12, pady=12)
+
+        self.ai_key_label = ctk.CTkLabel(key_row, text="🔑 Anthropic API Key:", font=Theme.FONT_LABEL, text_color=Theme.PRIMARY)
+        self.ai_key_label.pack(side="left", padx=(0, 8))
+        self.ai_key_entry = ctk.CTkEntry(
+            key_row, width=340, show="•", corner_radius=Theme.RADIUS_SM, height=34,
+            placeholder_text="sk-ant-..."
+        )
+        self.ai_key_entry.pack(side="left", padx=(0, 10))
+
+        ctk.CTkButton(
+            key_row, text="💾 Save Key", width=110, height=34, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.SUCCESS, hover_color=Theme.SUCCESS_HOVER, font=("Segoe UI", 12, "bold"),
+            command=self.save_ai_key
+        ).pack(side="left", padx=(0, 10))
+
+        self.ai_status_label = ctk.CTkLabel(
+            key_row,
+            text=("✅ Key সেট আছে" if ai.is_configured() else "⚠ Key সেট নেই"),
+            font=("Segoe UI", 12, "bold"),
+            text_color=(Theme.SUCCESS if ai.is_configured() else Theme.DANGER)
+        )
+        self.ai_status_label.pack(side="left")
+
+        # প্রথমবার তৈরির সময় label/placeholder/key/status-কে বর্তমানে সেভ করা Provider-এর
+        # সাথে সিঙ্ক করে নেওয়া হচ্ছে (যাতে আগে থেকে Gemini/OpenAI সিলেক্ট করা থাকলেও
+        # লেবেলে ভুলভাবে "Anthropic API Key" না দেখায়)।
+        self.on_ai_provider_change()
+
+        # ---------- Student সিলেক্টর ----------
+        sel_card = ctk.CTkFrame(
+            parent, corner_radius=Theme.RADIUS, fg_color=Theme.CARD,
+            border_width=1, border_color=Theme.CARD_BORDER
+        )
+        sel_card.pack(fill="x", padx=10, pady=(0, 10))
+
+        ctk.CTkLabel(
+            sel_card,
+            text="👉 প্রথমে 'Result / Merit List' ট্যাবে গিয়ে Class + Exam সিলেক্ট করে 📊 Generate Result করুন, তারপর নিচে 🔄 Load Students চাপুন।",
+            font=("Segoe UI", 12), text_color=Theme.TEXT_MUTED, anchor="w",
+            wraplength=1000, justify="left"
+        ).pack(anchor="w", padx=12, pady=(12, 8))
+
+        row_b = ctk.CTkFrame(sel_card, fg_color="transparent")
+        row_b.pack(fill="x", padx=12, pady=(0, 12))
+
+        ctk.CTkButton(
+            row_b, text="🔄 Load Students", width=150, height=34, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER, font=("Segoe UI", 12, "bold"),
+            command=self.load_ai_students
+        ).pack(side="left", padx=(0, 12))
+
+        self.ai_student_combo = ctk.CTkComboBox(
+            row_b, values=[], width=340, state="readonly", corner_radius=Theme.RADIUS_SM, height=34,
+            button_color=Theme.PRIMARY, button_hover_color=Theme.PRIMARY_HOVER
+        )
+        self.ai_student_combo.pack(side="left")
+
+        # ---------- ফিচার বাটনসমূহ ----------
+        btn_card = ctk.CTkFrame(
+            parent, corner_radius=Theme.RADIUS, fg_color=Theme.CARD,
+            border_width=1, border_color=Theme.CARD_BORDER
+        )
+        btn_card.pack(fill="x", padx=10, pady=(0, 10))
+        btn_row = ctk.CTkFrame(btn_card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=12, pady=12)
+
+        ctk.CTkButton(
+            btn_row, text="🥇 AI Result Summary", width=190, height=36, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER, font=("Segoe UI", 12, "bold"),
+            command=lambda: self.run_ai_feature("summary")
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            btn_row, text="🥈 AI Subject Analysis", width=190, height=36, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER, font=("Segoe UI", 12, "bold"),
+            command=lambda: self.run_ai_feature("subject")
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            btn_row, text="🥉 AI Study Recommendation", width=215, height=36, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.WARNING, hover_color=Theme.WARNING_HOVER, font=("Segoe UI", 12, "bold"),
+            command=lambda: self.run_ai_feature("study")
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            btn_row, text="🏅 AI Progress Analysis", width=195, height=36, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.PURPLE, hover_color=Theme.PURPLE_HOVER, font=("Segoe UI", 12, "bold"),
+            command=lambda: self.run_ai_feature("progress")
+        ).pack(side="left")
+
+        # ---------- আউটপুট বক্স ----------
+        out_card = ctk.CTkFrame(
+            parent, corner_radius=Theme.RADIUS, fg_color=Theme.CARD,
+            border_width=1, border_color=Theme.CARD_BORDER
+        )
+        out_card.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        ctk.CTkLabel(out_card, text="📋 ফলাফল", font=Theme.FONT_SECTION, text_color=Theme.PRIMARY, anchor="w").pack(anchor="w", padx=12, pady=(10, 4))
+
+        self.ai_output_box = ctk.CTkTextbox(out_card, height=200, corner_radius=Theme.RADIUS_SM, font=("Segoe UI", 12), wrap="word")
+        self.ai_output_box.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.ai_output_box.insert("1.0", "এখানে AI-এর উত্তর দেখানো হবে। উপরের বাটনগুলো ব্যবহার করুন।")
+        self.ai_output_box.configure(state="disabled")
+
+        # ---------- 🎖️ AI Chat Assistant ----------
+        chat_card = ctk.CTkFrame(
+            parent, corner_radius=Theme.RADIUS, fg_color=Theme.CARD,
+            border_width=1, border_color=Theme.CARD_BORDER
+        )
+        chat_card.pack(fill="both", expand=True, padx=10, pady=(0, 15))
+
+        ctk.CTkLabel(chat_card, text="🎖️ AI Chat Assistant", font=Theme.FONT_SECTION, text_color=Theme.PRIMARY, anchor="w").pack(anchor="w", padx=12, pady=(10, 4))
+
+        self.ai_chat_box = ctk.CTkTextbox(chat_card, height=150, corner_radius=Theme.RADIUS_SM, font=("Segoe UI", 12), wrap="word")
+        self.ai_chat_box.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        self.ai_chat_box.configure(state="disabled")
+
+        chat_input_row = ctk.CTkFrame(chat_card, fg_color="transparent")
+        chat_input_row.pack(fill="x", padx=12, pady=(0, 12))
+
+        self.ai_chat_entry = ctk.CTkEntry(
+            chat_input_row, placeholder_text="প্রশ্ন লিখুন... (যেমন: এই শিক্ষার্থীকে কীভাবে সাহায্য করবো?)",
+            corner_radius=Theme.RADIUS_SM, height=36
+        )
+        self.ai_chat_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.ai_chat_entry.bind("<Return>", lambda e: self.send_ai_chat())
+
+        ctk.CTkButton(
+            chat_input_row, text="➤ Send", width=90, height=36, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.SUCCESS, hover_color=Theme.SUCCESS_HOVER, font=("Segoe UI", 12, "bold"),
+            command=self.send_ai_chat
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            chat_input_row, text="🗑 Clear", width=90, height=36, corner_radius=Theme.RADIUS_SM,
+            fg_color=Theme.NEUTRAL, hover_color=Theme.NEUTRAL_HOVER, font=("Segoe UI", 12, "bold"),
+            command=self.clear_ai_chat
+        ).pack(side="left", padx=(10, 0))
+
+    # ---------- Provider পরিবর্তন ----------
+    def on_ai_provider_change(self, selected_display=None):
+        provider = self._ai_provider_display.get(self.ai_provider_combo.get(), "anthropic")
+        ai.save_provider(provider)
+
+        label_map = {
+            "openai": "🔑 OpenAI API Key:",
+            "gemini": "🔑 Gemini API Key (ফ্রি):",
+        }
+        placeholder_map = {
+            "openai": "sk-...",
+            "gemini": "AIza...",
+        }
+        self.ai_key_label.configure(text=label_map.get(provider, "🔑 Anthropic API Key:"))
+        self.ai_key_entry.configure(placeholder_text=placeholder_map.get(provider, "sk-ant-..."))
+
+        self.ai_key_entry.delete(0, "end")
+        existing_key = ai.get_api_key(provider)
+        if existing_key:
+            self.ai_key_entry.insert(0, existing_key)
+
+        configured = ai.is_configured(provider)
+        self.ai_status_label.configure(
+            text=("✅ Key সেট আছে" if configured else "⚠ Key সেট নেই"),
+            text_color=(Theme.SUCCESS if configured else Theme.DANGER)
+        )
+
+    # ---------- API Key সেভ ----------
+    def save_ai_key(self):
+        provider = self._ai_provider_display.get(self.ai_provider_combo.get(), "anthropic")
+        key = self.ai_key_entry.get().strip()
+        if not key:
+            label_map = {"openai": "OpenAI", "gemini": "Gemini"}
+            label = label_map.get(provider, "Anthropic")
+            messagebox.showwarning("Key ফাঁকা", f"একটা বৈধ {label} API Key লিখুন।")
+            return
+        try:
+            ok = ai.save_api_key(key, provider)
+        except ai.AIError as e:
+            messagebox.showerror("Key সমস্যা", str(e))
+            return
+        if ok:
+            self.ai_status_label.configure(text="✅ Key সেট আছে", text_color=Theme.SUCCESS)
+            messagebox.showinfo("সেভ হয়েছে", "API Key সেভ হয়েছে। এখন AI ফিচারগুলো ব্যবহার করতে পারবেন।")
+        else:
+            messagebox.showerror("ব্যর্থ", "API Key সেভ করা যায়নি।")
+
+    # ---------- Student লোড ----------
+    def load_ai_students(self):
+        if not self.res_last_data:
+            messagebox.showwarning("তথ্য নেই", "আগে 'Result / Merit List' ট্যাবে গিয়ে 📊 Generate Result করুন।")
+            return
+        self._ai_student_lookup = {
+            f"{r['roll']} - {r['name']}": r["student_id"] for r in self.res_last_data
+        }
+        labels = list(self._ai_student_lookup.keys())
+        self.ai_student_combo.configure(values=labels)
+        if labels:
+            self.ai_student_combo.set(labels[0])
+        messagebox.showinfo("লোড সম্পন্ন", f"{len(labels)} জন Student লোড হয়েছে।")
+
+    def get_selected_ai_record(self):
+        label = self.ai_student_combo.get()
+        if not label or not self._ai_student_lookup:
+            return None
+        student_id = self._ai_student_lookup.get(label)
+        return next((r for r in self.res_last_data if r["student_id"] == student_id), None)
+
+    # ---------- আউটপুট বক্স আপডেট ----------
+    def _set_ai_output(self, text):
+        self.ai_output_box.configure(state="normal")
+        self.ai_output_box.delete("1.0", "end")
+        self.ai_output_box.insert("1.0", text)
+        self.ai_output_box.configure(state="disabled")
+
+    # ---------- 🥇🥈🥉🏅 ফিচার রান (ব্যাকগ্রাউন্ড থ্রেডে, UI ফ্রিজ হবে না) ----------
+    def run_ai_feature(self, kind):
+        record = self.get_selected_ai_record()
+        if record is None:
+            messagebox.showwarning("Student নেই", "প্রথমে 🔄 Load Students চেপে একজন Student সিলেক্ট করুন।")
+            return
+
+        student_class = self.res_class_combo.get()
+        exam_label = self.res_exam_combo.get()
+        subjects = self.res_last_subjects
+        institute_name = sh.get_setting("institute_name") or ""
+
+        self._set_ai_output("⏳ AI থেকে উত্তর তৈরি হচ্ছে, একটু অপেক্ষা করুন...")
+
+        def worker():
+            try:
+                if kind == "summary":
+                    text = ai.result_summary(record, subjects, student_class, exam_label, institute_name)
+                elif kind == "subject":
+                    text = ai.subject_analysis(record, subjects, student_class, exam_label, institute_name)
+                elif kind == "study":
+                    text = ai.study_recommendation(record, subjects, student_class, exam_label, institute_name)
+                elif kind == "progress":
+                    history = ai.build_progress_history(DB_NAME, record["student_id"], student_class, get_grade)
+                    text = ai.progress_analysis(record["name"], record["roll"], history, student_class)
+                else:
+                    text = ""
+            except ai.AIError as e:
+                text = f"⚠ {e}"
+            except Exception as e:
+                text = f"⚠ একটা সমস্যা হয়েছে: {e}"
+            self.after(0, lambda: self._set_ai_output(text))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------- 🎖️ Chat Assistant ----------
+    def send_ai_chat(self):
+        msg = self.ai_chat_entry.get().strip()
+        if not msg:
+            return
+        self.ai_chat_entry.delete(0, "end")
+
+        self.ai_chat_box.configure(state="normal")
+        self.ai_chat_box.insert("end", f"🧑 আপনি: {msg}\n\n")
+        self.ai_chat_box.see("end")
+        self.ai_chat_box.configure(state="disabled")
+
+        self.ai_chat_history.append({"role": "user", "content": msg})
+
+        record = self.get_selected_ai_record()
+        context = ""
+        if record is not None:
+            context = ai.record_brief(
+                record, self.res_last_subjects, self.res_class_combo.get(),
+                self.res_exam_combo.get(), sh.get_setting("institute_name") or ""
+            )
+
+        history_snapshot = list(self.ai_chat_history)
+
+        def worker():
+            try:
+                reply = ai.chat_reply(history_snapshot, context=context)
+            except ai.AIError as e:
+                reply = f"⚠ {e}"
+            except Exception as e:
+                reply = f"⚠ একটা সমস্যা হয়েছে: {e}"
+
+            def update():
+                self.ai_chat_history.append({"role": "assistant", "content": reply})
+                self.ai_chat_box.configure(state="normal")
+                self.ai_chat_box.insert("end", f"🤖 AI: {reply}\n\n")
+                self.ai_chat_box.see("end")
+                self.ai_chat_box.configure(state="disabled")
+            self.after(0, update)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def clear_ai_chat(self):
+        self.ai_chat_history = []
+        self.ai_chat_box.configure(state="normal")
+        self.ai_chat_box.delete("1.0", "end")
+        self.ai_chat_box.configure(state="disabled")
